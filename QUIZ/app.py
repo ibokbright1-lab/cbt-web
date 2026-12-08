@@ -4,11 +4,16 @@ import json
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
-from datetime import datetime
+import urllib.request
+from datetime import datetime, timedelta
+from email.message import EmailMessage
 from functools import wraps
 from flask import Flask, jsonify, render_template, request, session
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
+
 
 app = Flask(__name__)
 app.secret_key = (os.environ.get("SECRET_KEY") or "").strip() or secrets.token_hex(32)
@@ -19,6 +24,9 @@ if (os.environ.get("FLASK_ENV") or "").strip().lower() == "production" or os.env
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scholars_cbt.db")
 ADMIN_PIN = (os.environ.get("CBT_ADMIN_PIN") or "2026").strip()
+TOKEN_SERIALIZER = URLSafeTimedSerializer(app.secret_key, salt="scholars-mobile-auth")
+TOKEN_MAX_AGE_SECONDS = 60 * 60 * 24 * 30  # 30 days
+
 VALID_CLASSES = {"JSS 1", "JSS 2", "JSS 3", "SSS 1", "SSS 2", "SSS 3"}
 CLASS_ALIASES = {
     "SS 1": "SSS 1",
@@ -33,14 +41,81 @@ CLASS_ALIASES = {
 }
 
 
+# =========================================================
+# CORS SUPPORT FOR EXPO / REACT NATIVE MOBILE CLIENT
+# =========================================================
+
+@app.after_request
+def add_mobile_cors_headers(response):
+    origin = request.headers.get("Origin")
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+    else:
+        response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    return response
+
+
+@app.route("/api/<path:_any_path>", methods=["OPTIONS"])
+def api_options_preflight(_any_path):
+    return ("", 204)
+
+
+# =========================================================
+# AUTH & TOKEN HELPERS
+# =========================================================
+
+def generate_auth_token(payload):
+    return TOKEN_SERIALIZER.dumps(payload)
+
+
+def decode_bearer_token():
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if not auth_header.lower().startswith("bearer "):
+        return None
+    raw_token = auth_header[7:].strip()
+    if not raw_token:
+        return None
+    try:
+        return TOKEN_SERIALIZER.loads(raw_token, max_age=TOKEN_MAX_AGE_SECONDS)
+    except (BadSignature, SignatureExpired):
+        return None
+
+
+def is_authorized_examiner():
+    if session.get("is_examiner"):
+        return True
+    token_data = decode_bearer_token()
+    if token_data and token_data.get("role") == "admin":
+        return True
+    return False
+
+
 def examiner_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not session.get("is_examiner"):
+        if not is_authorized_examiner():
             return jsonify({"error": "Examiner authorization required."}), 403
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+def get_current_student(conn):
+    token_data = decode_bearer_token()
+    student_id = None
+    if token_data and token_data.get("student_id"):
+        student_id = int(token_data["student_id"])
+    elif request.args.get("student_id"):
+        try:
+            student_id = int(request.args.get("student_id"))
+        except ValueError:
+            student_id = None
+    if not student_id:
+        return None
+    return conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
 
 
 def get_db_connection():
@@ -66,6 +141,19 @@ def normalize_class_level(raw_val, default="JSS 3"):
     if not cleaned:
         cleaned = default
     return CLASS_ALIASES.get(cleaned, cleaned)
+
+
+def normalize_ng_phone(raw_phone):
+    digits = re.sub(r"\D+", "", str(raw_phone or ""))
+    if not digits:
+        return ""
+    if digits.startswith("234") and len(digits) == 13:
+        return "+" + digits
+    if digits.startswith("0") and len(digits) == 11:
+        return "+234" + digits[1:]
+    if len(digits) == 10 and digits[0] in {"7", "8", "9"}:
+        return "+234" + digits
+    return "+" + digits if digits else ""
 
 
 def migrate_class_levels(cursor):
@@ -103,6 +191,29 @@ def normalize_existing_student_keys(cursor):
                 pass
 
 
+def seed_chat_rooms(cursor):
+    now_iso = datetime.utcnow().isoformat()
+    default_rooms = [
+        ("General Study Hub", "general", "ALL", "School-wide announcements, study tips, and cross-class discussions."),
+        ("JSS 1 Class Room", "class", "JSS 1", "Peer discussions, homework help, and BECE foundation prep for JSS 1."),
+        ("JSS 2 Class Room", "class", "JSS 2", "Peer discussions, notes review, and practice questions for JSS 2."),
+        ("JSS 3 Class Room", "class", "JSS 3", "BECE / Junior WAEC revision group and peer Q&A for JSS 3."),
+        ("SSS 1 Class Room", "class", "SSS 1", "Senior secondary foundation study group for SSS 1 students."),
+        ("SSS 2 Class Room", "class", "SSS 2", "WAEC / NECO preparation and peer discussions for SSS 2."),
+        ("SSS 3 Class Room", "class", "SSS 3", "Final-year WAEC, NECO & JAMB exam strategy and Q&A for SSS 3."),
+    ]
+    for name, room_type, class_level, description in default_rooms:
+        exists = cursor.execute(
+            "SELECT id FROM chat_rooms WHERE room_type = ? AND class_level = ?",
+            (room_type, class_level),
+        ).fetchone()
+        if not exists:
+            cursor.execute("""
+                INSERT INTO chat_rooms (name, room_type, class_level, description, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (name, room_type, class_level, description, now_iso))
+
+
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -117,6 +228,12 @@ def init_db():
             name_key TEXT NOT NULL,
             pin_hash TEXT NOT NULL,
             avatar_data TEXT DEFAULT '',
+            email TEXT DEFAULT '',
+            phone_number TEXT DEFAULT '',
+            email_verified INTEGER NOT NULL DEFAULT 0,
+            phone_verified INTEGER NOT NULL DEFAULT 0,
+            role TEXT NOT NULL DEFAULT 'student',
+            points INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             UNIQUE(school_key, class_level, name_key)
         )
@@ -234,6 +351,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
             mode TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT 'All Subjects',
             class_a TEXT DEFAULT '',
             class_b TEXT DEFAULT '',
             player_a_name TEXT DEFAULT '',
@@ -265,7 +383,55 @@ def init_db():
         )
     """)
 
+    # Phase 2 & 3: OTP Verification Codes & Community Chat Rooms
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS otp_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL,
+            channel TEXT NOT NULL,
+            target TEXT NOT NULL,
+            code_hash TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS chat_rooms (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            room_type TEXT NOT NULL,
+            class_level TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room_id INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL,
+            sender_name TEXT NOT NULL,
+            sender_class TEXT NOT NULL,
+            sender_avatar TEXT DEFAULT '',
+            content TEXT NOT NULL,
+            reply_to_id INTEGER DEFAULT NULL,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (room_id) REFERENCES chat_rooms(id) ON DELETE CASCADE
+        )
+    """)
+
     ensure_column_exists(cursor, "students", "avatar_data", "TEXT DEFAULT ''")
+    ensure_column_exists(cursor, "students", "email", "TEXT DEFAULT ''")
+    ensure_column_exists(cursor, "students", "phone_number", "TEXT DEFAULT ''")
+    ensure_column_exists(cursor, "students", "email_verified", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column_exists(cursor, "students", "phone_verified", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column_exists(cursor, "students", "role", "TEXT NOT NULL DEFAULT 'student'")
+    ensure_column_exists(cursor, "students", "points", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column_exists(cursor, "custom_tournaments", "subject", "TEXT NOT NULL DEFAULT 'All Subjects'")
     ensure_column_exists(cursor, "questions", "exam_source", "TEXT DEFAULT 'WAEC/JAMB/NECO'")
     ensure_column_exists(cursor, "exam_records", "reg_number", "TEXT DEFAULT ''")
     ensure_column_exists(cursor, "exam_records", "tab_warnings", "INTEGER DEFAULT 0")
@@ -277,8 +443,10 @@ def init_db():
     ensure_column_exists(cursor, "tournament_entries", "time_taken_seconds", "INTEGER DEFAULT 0")
     ensure_column_exists(cursor, "tournament_entries", "speed_bonus", "INTEGER DEFAULT 0")
     ensure_column_exists(cursor, "tournament_entries", "avatar_data", "TEXT DEFAULT ''")
+
     migrate_class_levels(cursor)
     normalize_existing_student_keys(cursor)
+    seed_chat_rooms(cursor)
 
     cursor.execute("SELECT COUNT(*) AS cnt FROM questions")
     if cursor.fetchone()["cnt"] == 0:
@@ -371,6 +539,22 @@ def init_db():
 
 
 init_db()
+
+
+def serialize_student_private(student_row):
+    return {
+        "id": student_row["id"],
+        "school_name": student_row["school_name"],
+        "class_level": student_row["class_level"],
+        "full_name": student_row["full_name"],
+        "avatar_data": student_row["avatar_data"] or "",
+        "email": student_row["email"] or "",
+        "phone_number": student_row["phone_number"] or "",
+        "email_verified": bool(student_row["email_verified"]),
+        "phone_verified": bool(student_row["phone_verified"]),
+        "role": student_row["role"] or "student",
+        "points": int(student_row["points"] or 0),
+    }
 
 
 def row_to_question_dict(row):
@@ -521,7 +705,7 @@ def parse_correct_option(raw_val):
         suffix = cleaned.replace("OPTION ", "").strip()
         if suffix in mapping:
             return mapping[suffix]
-    return 0
+    return None
 
 
 def insert_questions_from_csv_text(cursor, raw_text, default_class="JSS 3", default_subject="", default_topic=""):
@@ -591,7 +775,12 @@ def insert_questions_from_csv_text(cursor, raw_text, default_class="JSS 3", defa
             get_col(row_dict, "option_c"),
             get_col(row_dict, "option_d"),
         ]
-        if not all(opts):
+        if not all(opts) or any("(select " in o.lower() for o in opts):
+            skipped_count += 1
+            continue
+
+        correct_idx = parse_correct_option(get_col(row_dict, "correct_option", ""))
+        if correct_idx is None:
             skipped_count += 1
             continue
 
@@ -600,7 +789,6 @@ def insert_questions_from_csv_text(cursor, raw_text, default_class="JSS 3", defa
             duplicate_count += 1
             continue
 
-        correct_idx = parse_correct_option(get_col(row_dict, "correct_option", "A"))
         explanation = get_col(row_dict, "explanation", "")
 
         cursor.execute("""
@@ -633,7 +821,7 @@ def index():
 
 
 # =========================================================
-# STUDENT AUTHENTICATION (CASE-INSENSITIVE NAME, STRICT PIN)
+# STUDENT AUTHENTICATION (WEB + MOBILE TOKEN + ADMIN ROLE)
 # =========================================================
 
 @app.route("/api/register", methods=["POST"])
@@ -644,6 +832,8 @@ def api_register():
     full_name = " ".join(str(data.get("full_name", "")).strip().split())
     pin = str(data.get("pin", "")).strip()
     avatar_data = str(data.get("avatar_data", "")).strip()
+    email = str(data.get("email", "")).strip().lower()
+    phone_number = normalize_ng_phone(data.get("phone_number", ""))
 
     if not school_name or not full_name:
         return jsonify({"ok": False, "error": "School name and full name are required."}), 400
@@ -661,25 +851,31 @@ def api_register():
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO students (
-                school_name, school_key, class_level, full_name, name_key, pin_hash, avatar_data, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (school_name, school_key, class_level, full_name, name_key, pin_hash, avatar_data, datetime.utcnow().isoformat()))
+                school_name, school_key, class_level, full_name, name_key, pin_hash,
+                avatar_data, email, phone_number, email_verified, phone_verified, role, points, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'student', 0, ?)
+        """, (
+            school_name, school_key, class_level, full_name, name_key, pin_hash,
+            avatar_data, email, phone_number, datetime.utcnow().isoformat()
+        ))
         new_id = cursor.lastrowid
         conn.commit()
+        student_row = conn.execute("SELECT * FROM students WHERE id = ?", (new_id,)).fetchone()
     except sqlite3.IntegrityError:
         conn.close()
-        return jsonify({"ok": False, "error": "A student with this name is already registered in this class."}), 400
+        return jsonify({
+            "ok": False,
+            "alreadyExists": True,
+            "error": "An account with this name already exists in this class. Please log in instead."
+        }), 409
 
     conn.close()
+    student_payload = serialize_student_private(student_row)
+    token = generate_auth_token({"student_id": new_id, "role": student_payload["role"]})
     return jsonify({
         "ok": True,
-        "student": {
-            "id": new_id,
-            "school_name": school_name,
-            "class_level": class_level,
-            "full_name": full_name,
-            "avatar_data": avatar_data
-        }
+        "token": token,
+        "student": student_payload
     }), 201
 
 
@@ -696,7 +892,7 @@ def api_login():
 
     conn = get_db_connection()
     student = conn.execute("""
-        SELECT id, school_name, class_level, full_name, pin_hash, avatar_data
+        SELECT *
         FROM students
         WHERE LOWER(TRIM(school_key)) = ? AND UPPER(TRIM(class_level)) = ? AND LOWER(TRIM(name_key)) = ?
     """, (school_key, class_level, name_key)).fetchone()
@@ -708,15 +904,29 @@ def api_login():
     if not check_password_hash(student["pin_hash"], pin):
         return jsonify({"ok": False, "error": "Incorrect 4-digit PIN."}), 401
 
+    student_payload = serialize_student_private(student)
+    token = generate_auth_token({"student_id": student["id"], "role": student_payload["role"]})
+    needs_verification = not (student_payload["email_verified"] or student_payload["phone_verified"])
+
     return jsonify({
         "ok": True,
-        "student": {
-            "id": student["id"],
-            "school_name": student["school_name"],
-            "class_level": student["class_level"],
-            "full_name": student["full_name"],
-            "avatar_data": student["avatar_data"] or ""
-        }
+        "token": token,
+        "needsVerification": needs_verification,
+        "student": student_payload
+    }), 200
+
+
+@app.route("/api/mobile/admin-login", methods=["POST"])
+def api_mobile_admin_login():
+    data = request.get_json(silent=True) or {}
+    entered_pin = str(data.get("pin", "")).strip()
+    if not entered_pin or entered_pin != ADMIN_PIN:
+        return jsonify({"ok": False, "error": "Invalid examiner passcode."}), 401
+    token = generate_auth_token({"student_id": 0, "role": "admin"})
+    return jsonify({
+        "ok": True,
+        "token": token,
+        "role": "admin"
     }), 200
 
 
@@ -732,6 +942,7 @@ def api_update_student_avatar():
     conn.execute("UPDATE students SET avatar_data = ? WHERE id = ?", (avatar_data, int(student_id)))
     conn.execute("UPDATE tournament_entries SET avatar_data = ? WHERE student_id = ?", (avatar_data, int(student_id)))
     conn.execute("UPDATE custom_tournament_entries SET avatar_data = ? WHERE student_id = ?", (avatar_data, int(student_id)))
+    conn.execute("UPDATE chat_messages SET sender_avatar = ? WHERE sender_id = ?", (avatar_data, int(student_id)))
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "avatar_data": avatar_data})
@@ -753,6 +964,441 @@ def api_verify_pin():
         return jsonify({"valid": True}), 200
     session.pop("is_examiner", None)
     return jsonify({"valid": False, "error": "Invalid examiner passcode."}), 401
+
+
+# =========================================================
+# PHASE 3: AUTOMATED PYTHON OTP BOT (GMAIL + PHONE)
+# =========================================================
+
+def dispatch_gmail_otp(to_email, code, student_name):
+    smtp_host = (os.environ.get("SMTP_HOST") or "smtp.gmail.com").strip()
+    smtp_port = int((os.environ.get("SMTP_PORT") or "465").strip())
+    smtp_user = (os.environ.get("SMTP_USER") or "").strip()
+    smtp_pass = (os.environ.get("SMTP_PASS") or "").strip()
+
+    if not smtp_user or not smtp_pass:
+        print(f"\n[DEV OTP - EMAIL] {student_name} ({to_email}) -> Code: {code}\n", flush=True)
+        return True, f"Dev mode code logged in server terminal: {code}"
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Your Scholars CBT Verification Code: {code}"
+    msg["From"] = smtp_user
+    msg["To"] = to_email
+    msg.set_content(
+        f"Hello {student_name},\n\n"
+        f"Your Scholars CBT verification code is: {code}\n"
+        f"This code expires in 10 minutes. Do not share it with anyone.\n"
+    )
+    with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
+        server.login(smtp_user, smtp_pass)
+        server.send_message(msg)
+    return True, "Sent via Gmail"
+
+
+def dispatch_phone_otp(to_phone, code):
+    termii_key = (os.environ.get("TERMII_API_KEY") or "").strip()
+    sender_id = (os.environ.get("TERMII_SENDER_ID") or "ScholarsCBT").strip()
+    if not termii_key:
+        print(f"\n[DEV OTP - SMS] {to_phone} -> Code: {code}\n", flush=True)
+        return True, f"Dev mode code logged in server terminal: {code}"
+
+    payload = json.dumps({
+        "to": to_phone.lstrip("+"),
+        "from": sender_id,
+        "sms": f"Your Scholars CBT verification code is {code}. Expires in 10 minutes.",
+        "type": "plain",
+        "channel": "generic",
+        "api_key": termii_key,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://api.ng.termii.com/api/sms/send",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if 200 <= resp.status < 300:
+            return True, "Sent via SMS"
+    return False, "SMS provider rejected the request."
+
+
+@app.route("/api/otp/request", methods=["POST"])
+def api_request_otp():
+    data = request.get_json(silent=True) or {}
+    student_id = int(data.get("student_id") or 0)
+    channel = str(data.get("channel", "email")).strip().lower()
+    raw_target = str(data.get("target", "")).strip()
+
+    if channel not in {"email", "phone"}:
+        return jsonify({"ok": False, "error": "Channel must be 'email' or 'phone'."}), 400
+
+    conn = get_db_connection()
+    student = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
+    if not student:
+        conn.close()
+        return jsonify({"ok": False, "error": "Student account not found."}), 404
+
+    if channel == "email":
+        target = raw_target.lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", target):
+            conn.close()
+            return jsonify({"ok": False, "error": "Enter a valid Gmail/email address."}), 400
+    else:
+        target = normalize_ng_phone(raw_target)
+        if len(target) < 11:
+            conn.close()
+            return jsonify({"ok": False, "error": "Enter a valid Nigerian phone number (e.g. 08012345678)."}), 400
+
+    # 60-second cooldown check
+    recent = conn.execute("""
+        SELECT created_at FROM otp_codes
+        WHERE student_id = ? AND channel = ?
+        ORDER BY id DESC LIMIT 1
+    """, (student_id, channel)).fetchone()
+    if recent:
+        try:
+            last_sent = datetime.fromisoformat(recent["created_at"])
+            elapsed = (datetime.utcnow() - last_sent).total_seconds()
+            if elapsed < 60:
+                conn.close()
+                return jsonify({"ok": False, "error": f"Please wait {int(60 - elapsed)}s before requesting another code."}), 429
+        except ValueError:
+            pass
+
+    raw_code = f"{secrets.randbelow(1000000):06d}"
+    code_hash = generate_password_hash(raw_code)
+    now = datetime.utcnow()
+    expires_at = (now + timedelta(minutes=10)).isoformat()
+
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO otp_codes (student_id, channel, target, code_hash, attempts, expires_at, created_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?)
+    """, (student_id, channel, target, code_hash, expires_at, now.isoformat()))
+
+    if channel == "email":
+        cursor.execute("UPDATE students SET email = ? WHERE id = ?", (target, student_id))
+    else:
+        cursor.execute("UPDATE students SET phone_number = ? WHERE id = ?", (target, student_id))
+    conn.commit()
+    conn.close()
+
+    try:
+        if channel == "email":
+            sent, status_msg = dispatch_gmail_otp(target, raw_code, student["full_name"])
+        else:
+            sent, status_msg = dispatch_phone_otp(target, raw_code)
+    except Exception as exc:
+        sent, status_msg = False, str(exc)
+
+    if not sent:
+        return jsonify({
+            "ok": False,
+            "error": f"Could not deliver OTP yet ({status_msg}). Check server SMTP/SMS environment keys."
+        }), 502
+
+    return jsonify({"ok": True, "message": f"Verification code sent to {target}."}), 200
+
+
+@app.route("/api/otp/verify", methods=["POST"])
+def api_verify_otp():
+    data = request.get_json(silent=True) or {}
+    student_id = int(data.get("student_id") or 0)
+    channel = str(data.get("channel", "email")).strip().lower()
+    code = str(data.get("code", "")).strip()
+
+    if not re.fullmatch(r"\d{6}", code):
+        return jsonify({"ok": False, "error": "Enter the 6-digit verification code."}), 400
+
+    conn = get_db_connection()
+    otp_row = conn.execute("""
+        SELECT * FROM otp_codes
+        WHERE student_id = ? AND channel = ?
+        ORDER BY id DESC LIMIT 1
+    """, (student_id, channel)).fetchone()
+
+    if not otp_row:
+        conn.close()
+        return jsonify({"ok": False, "error": "No verification code requested yet."}), 400
+
+    if otp_row["attempts"] >= 5:
+        conn.close()
+        return jsonify({"ok": False, "error": "Too many failed attempts. Request a new code."}), 429
+
+    if datetime.utcnow() > datetime.fromisoformat(otp_row["expires_at"]):
+        conn.close()
+        return jsonify({"ok": False, "error": "Code has expired. Please request a fresh code."}), 400
+
+    if not check_password_hash(otp_row["code_hash"], code):
+        conn.execute("UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?", (otp_row["id"],))
+        conn.commit()
+        conn.close()
+        return jsonify({"ok": False, "error": "Invalid verification code."}), 401
+
+    if channel == "email":
+        conn.execute("UPDATE students SET email = ?, email_verified = 1 WHERE id = ?", (otp_row["target"], student_id))
+    else:
+        conn.execute("UPDATE students SET phone_number = ?, phone_verified = 1 WHERE id = ?", (otp_row["target"], student_id))
+
+    conn.execute("DELETE FROM otp_codes WHERE student_id = ? AND channel = ?", (student_id, channel))
+    conn.commit()
+    student = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
+    conn.close()
+
+    return jsonify({
+        "ok": True,
+        "student": serialize_student_private(student)
+    }), 200
+
+
+# =========================================================
+# PHASE 2: PUBLIC STUDENT PROFILE & COMMUNITY GROUP CHATS
+# =========================================================
+
+@app.route("/api/users/<int:student_id>/profile", methods=["GET"])
+def api_get_public_student_profile(student_id):
+    conn = get_db_connection()
+    student = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
+    if not student:
+        conn.close()
+        return jsonify({"error": "Student profile not found."}), 404
+
+    records = conn.execute("""
+        SELECT percentage, points_earned, subjects_json, date_label
+        FROM exam_records
+        WHERE LOWER(TRIM(candidate_name)) = ? AND UPPER(TRIM(class_level)) = ?
+        ORDER BY id DESC
+    """, (normalize_key(student["full_name"]), normalize_class_level(student["class_level"]))).fetchall()
+    conn.close()
+
+    quizzes_taken = len(records)
+    avg_score = round(sum(r["percentage"] for r in records) / quizzes_taken, 1) if quizzes_taken else 0.0
+    best_score = max((r["percentage"] for r in records), default=0)
+    record_points = sum(int(r["points_earned"] or 0) for r in records)
+    total_points = max(int(student["points"] or 0), record_points)
+
+    return jsonify({
+        "id": student["id"],
+        "fullName": student["full_name"],
+        "schoolName": student["school_name"],
+        "classLevel": student["class_level"],
+        "avatarData": student["avatar_data"] or "",
+        "role": student["role"] or "student",
+        "isVerified": bool(student["email_verified"] or student["phone_verified"]),
+        "points": total_points,
+        "quizzesTaken": quizzes_taken,
+        "averageScore": avg_score,
+        "bestScore": best_score,
+    })
+
+
+@app.route("/api/chat/rooms", methods=["GET"])
+def api_get_chat_rooms():
+    class_filter = request.args.get("class_level", "").strip()
+    conn = get_db_connection()
+    if class_filter:
+        norm_cls = normalize_class_level(class_filter, default=class_filter)
+        rows = conn.execute("""
+            SELECT * FROM chat_rooms
+            WHERE room_type = 'general' OR class_level = ?
+            ORDER BY CASE WHEN room_type = 'general' THEN 0 ELSE 1 END, id ASC
+        """, (norm_cls,)).fetchall()
+    else:
+        rows = conn.execute("""
+            SELECT * FROM chat_rooms
+            ORDER BY CASE WHEN room_type = 'general' THEN 0 ELSE 1 END, id ASC
+        """).fetchall()
+    conn.close()
+    return jsonify([
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "roomType": r["room_type"],
+            "classLevel": r["class_level"],
+            "description": r["description"] or "",
+        }
+        for r in rows
+    ])
+
+
+@app.route("/api/chat/rooms/<int:room_id>/messages", methods=["GET"])
+def api_get_chat_messages(room_id):
+    after_id = int(request.args.get("after_id") or 0)
+    limit = min(100, max(10, int(request.args.get("limit") or 50)))
+    conn = get_db_connection()
+    if after_id > 0:
+        rows = conn.execute("""
+            SELECT * FROM chat_messages
+            WHERE room_id = ? AND id > ?
+            ORDER BY id ASC LIMIT ?
+        """, (room_id, after_id, limit)).fetchall()
+    else:
+        rows = conn.execute("""
+            SELECT * FROM (
+                SELECT * FROM chat_messages WHERE room_id = ? ORDER BY id DESC LIMIT ?
+            ) sub ORDER BY id ASC
+        """, (room_id, limit)).fetchall()
+    conn.close()
+    return jsonify([
+        {
+            "id": m["id"],
+            "roomId": m["room_id"],
+            "senderId": m["sender_id"],
+            "senderName": m["sender_name"],
+            "senderClass": m["sender_class"],
+            "senderAvatar": m["sender_avatar"] or "",
+            "content": m["content"],
+            "replyToId": m["reply_to_id"],
+            "isPinned": bool(m["is_pinned"]),
+            "createdAt": m["created_at"],
+        }
+        for m in rows
+    ])
+
+
+@app.route("/api/chat/rooms/<int:room_id>/messages", methods=["POST"])
+def api_post_chat_message(room_id):
+    data = request.get_json(silent=True) or {}
+    content = str(data.get("content", "")).strip()
+    reply_to_id = data.get("replyToId")
+
+    if not content:
+        return jsonify({"error": "Message cannot be empty."}), 400
+    if len(content) > 1000:
+        return jsonify({"error": "Message is too long (max 1000 characters)."}), 400
+
+    conn = get_db_connection()
+    room = conn.execute("SELECT * FROM chat_rooms WHERE id = ?", (room_id,)).fetchone()
+    if not room:
+        conn.close()
+        return jsonify({"error": "Chat room not found."}), 404
+
+    student_id = int(data.get("studentId") or 0)
+    token_data = decode_bearer_token()
+    if token_data and token_data.get("student_id"):
+        student_id = int(token_data["student_id"])
+
+    student = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
+    if not student:
+        conn.close()
+        return jsonify({"error": "Please log in to post messages."}), 401
+
+    if room["room_type"] == "class" and student["class_level"] != room["class_level"] and student["role"] != "admin":
+        conn.close()
+        return jsonify({"error": f"This group is restricted to {room['class_level']} members."}), 403
+
+    now_iso = datetime.utcnow().isoformat()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO chat_messages (
+            room_id, sender_id, sender_name, sender_class, sender_avatar, content, reply_to_id, is_pinned, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+    """, (
+        room_id,
+        student["id"],
+        student["full_name"],
+        student["class_level"],
+        student["avatar_data"] or "",
+        content,
+        int(reply_to_id) if reply_to_id else None,
+        now_iso,
+    ))
+    new_id = cursor.lastrowid
+    conn.commit()
+    msg = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (new_id,)).fetchone()
+    conn.close()
+
+    return jsonify({
+        "ok": True,
+        "message": {
+            "id": msg["id"],
+            "roomId": msg["room_id"],
+            "senderId": msg["sender_id"],
+            "senderName": msg["sender_name"],
+            "senderClass": msg["sender_class"],
+            "senderAvatar": msg["sender_avatar"] or "",
+            "content": msg["content"],
+            "replyToId": msg["reply_to_id"],
+            "isPinned": bool(msg["is_pinned"]),
+            "createdAt": msg["created_at"],
+        }
+    }), 201
+
+
+@app.route("/api/chat/messages/<int:msg_id>", methods=["DELETE"])
+@examiner_required
+def api_delete_chat_message(msg_id):
+    conn = get_db_connection()
+    conn.execute("DELETE FROM chat_messages WHERE id = ?", (msg_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "id": msg_id})
+
+
+# =========================================================
+# PHASE 2: IN-NOTE "ASK A QUESTION" STUDY CHATBOT ENDPOINT
+# =========================================================
+
+@app.route("/api/ask-tutor", methods=["POST"])
+def api_ask_tutor():
+    data = request.get_json(silent=True) or {}
+    question = str(data.get("question", "")).strip()
+    class_level = normalize_class_level(data.get("classLevel", "SSS 2"), default="SSS 2")
+    subject = str(data.get("subject", "")).strip()
+    topic = str(data.get("topic", "")).strip()
+    section_text = str(data.get("sectionText", "")).strip()[:2000]
+
+    if not question:
+        return jsonify({"error": "Please enter a question to ask the study assistant."}), 400
+
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return jsonify({
+            "ok": True,
+            "answer": (
+                f"**Study Tip ({class_level} — {subject or 'General'}):**\n"
+                f"To unlock live AI explanations here, add your `GEMINI_API_KEY` to the server environment variables. "
+                f"Meanwhile, review the key definitions and worked examples under **{topic or 'this topic'}**."
+            )
+        }), 200
+
+    prompt_text = (
+        f"You are a friendly, clear Nigerian secondary school tutor helping a {class_level} student "
+        f"studying {subject} — Topic: '{topic}'.\n"
+        f"Selected Note Context:\n{section_text or '(No specific paragraph highlighted)'}\n\n"
+        f"Student's Question: {question}\n\n"
+        "Instructions:\n"
+        "- Answer clearly at the Nigerian NERDC / BECE / WAEC / NECO / JAMB level.\n"
+        "- Use short paragraphs, bullet points, bold key terms, and step-by-step calculations where needed.\n"
+        "- Keep it concise, accurate, and easy to read on a mobile phone screen."
+    )
+
+    req_body = json.dumps({
+        "contents": [{"parts": [{"text": prompt_text}]}]
+    }).encode("utf-8")
+
+    try:
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+            data=req_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+            answer = (
+                parsed.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if not answer:
+                answer = "I couldn't generate an explanation right now. Please rephrase your question and try again."
+            return jsonify({"ok": True, "answer": answer}), 200
+    except Exception:
+        return jsonify({"error": "Study assistant is temporarily unavailable. Please try again in a moment."}), 502
 
 
 # =========================================================
@@ -1156,7 +1802,7 @@ def api_resolve_flag(flag_id):
 
 
 # =========================================================
-# EXAM RECORDS & LEADERBOARD (100% PRESERVED — ZERO REGRESSION)
+# EXAM RECORDS & LEADERBOARD (100% PRESERVED + POINTS SYNC)
 # =========================================================
 
 @app.route("/api/records", methods=["GET"])
@@ -1228,6 +1874,13 @@ def api_save_record():
         datetime.utcnow().isoformat()
     ))
     new_id = cursor.lastrowid
+
+    cursor.execute("""
+        UPDATE students
+        SET points = points + ?
+        WHERE LOWER(TRIM(full_name)) = ? AND UPPER(TRIM(class_level)) = ?
+    """, (points_earned, normalize_key(candidate_name), class_level))
+
     conn.commit()
     row = conn.execute("SELECT * FROM exam_records WHERE id = ?", (new_id,)).fetchone()
     conn.close()
@@ -1280,6 +1933,11 @@ def api_sync_local_records():
                 percentage, points_earned, streak, tab_warnings, json.dumps(topic_stats),
                 json.dumps(question_ids), date_label, datetime.utcnow().isoformat()
             ))
+            cursor.execute("""
+                UPDATE students
+                SET points = points + ?
+                WHERE LOWER(TRIM(full_name)) = ? AND UPPER(TRIM(class_level)) = ?
+            """, (points_earned, normalize_key(candidate_name), class_level))
             synced += 1
 
     conn.commit()
@@ -1486,7 +2144,7 @@ def api_clear_tournaments():
 
 
 # =========================================================
-# CUSTOM TOURNAMENTS API (TWO-CLASS & 1-ON-1 HEAD-TO-HEAD)
+# CUSTOM TOURNAMENTS API (TWO-CLASS & 1-ON-1 + SUBJECT FILTER)
 # =========================================================
 
 @app.route("/api/custom-tournaments", methods=["GET"])
@@ -1513,6 +2171,7 @@ def api_get_custom_tournaments():
             "id": t["id"],
             "title": t["title"],
             "mode": t["mode"],
+            "subject": t["subject"] or "All Subjects",
             "classA": t["class_a"] or "",
             "classB": t["class_b"] or "",
             "playerAName": t["player_a_name"] or "",
@@ -1534,6 +2193,7 @@ def api_create_custom_tournament():
     if mode not in {"two_class", "one_on_one"}:
         return jsonify({"error": "Invalid mode. Choose two_class or one_on_one."}), 400
 
+    subject = str(data.get("subject", "All Subjects")).strip() or "All Subjects"
     class_a = normalize_class_level(data.get("classA", ""), default="")
     class_b = normalize_class_level(data.get("classB", ""), default="")
     player_a = " ".join(str(data.get("playerAName", "")).strip().split())
@@ -1548,9 +2208,9 @@ def api_create_custom_tournament():
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO custom_tournaments (
-            title, mode, class_a, class_b, player_a_name, player_b_name, is_open, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-    """, (title, mode, class_a, class_b, player_a, player_b, datetime.utcnow().isoformat()))
+            title, mode, subject, class_a, class_b, player_a_name, player_b_name, is_open, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    """, (title, mode, subject, class_a, class_b, player_a, player_b, datetime.utcnow().isoformat()))
     new_id = cursor.lastrowid
     conn.commit()
     conn.close()
